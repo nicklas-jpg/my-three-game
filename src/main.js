@@ -260,7 +260,7 @@ controls.addEventListener('unlock', () => {
 
 const hud = document.createElement('div')
 hud.id = 'hud'
-hud.innerHTML = '<div id="crosshair">+</div><div id="score">Points: 0</div><div id="weapon">Weapon: Pistol</div><div id="pickupText">Pick up the machine gun</div><div id="stationHint">Press U at upgrade station</div>'
+hud.innerHTML = '<div id="crosshair">+</div><div id="score">Points: 0</div><div id="weapon">Weapon: Pistol</div><div id="pickupText">Pick up the machine gun</div><div id="stationHint">Press U at upgrade station</div><div id="multiplayerStatus">Multiplayer: offline</div>'
 document.body.appendChild(hud)
 
 const upgradePanel = document.createElement('div')
@@ -273,6 +273,7 @@ const scoreEl = document.getElementById('score')
 const weaponEl = document.getElementById('weapon')
 const pickupTextEl = document.getElementById('pickupText')
 const stationHintEl = document.getElementById('stationHint')
+const multiplayerStatusEl = document.getElementById('multiplayerStatus')
 
 const fireRates = {
   pistol: 0.28,
@@ -296,6 +297,15 @@ let currentWeapon = 'pistol'
 let triggerHeld = false
 let shotCooldown = 0
 let upgradeOpen = false
+let multiplayerSocket = null
+let multiplayerConnected = false
+let localPlayerId = null
+let lastStateSend = 0
+const otherPlayers = new Map()
+let reconnectTimeout = null
+
+const stateSendRate = 0.05
+const remoteLerp = 0.2
 const unlockedWeapons = {
   pistol: true,
   machineGun: false,
@@ -310,6 +320,158 @@ function isNearUpgradeStation() {
 function setUpgradeOpen(open) {
   upgradeOpen = open
   upgradePanel.style.display = open ? 'block' : 'none'
+}
+
+function setMultiplayerStatus(label) {
+  multiplayerStatusEl.textContent = `Multiplayer: ${label}`
+}
+
+function lerpAngle(current, target, t) {
+  const delta = ((target - current + Math.PI) % (Math.PI * 2)) - Math.PI
+  return current + delta * t
+}
+
+function createRemotePlayer(id) {
+  const group = new THREE.Group()
+
+  const torso = new THREE.Mesh(
+    new THREE.CapsuleGeometry(0.28, 0.85, 6, 12),
+    new THREE.MeshStandardMaterial({ color: 0x7fa7d6 }),
+  )
+  torso.position.y = 1.02
+
+  const head = new THREE.Mesh(
+    new THREE.SphereGeometry(0.22, 12, 12),
+    new THREE.MeshStandardMaterial({ color: 0xe6bf9b }),
+  )
+  head.position.y = 1.78
+
+  const weaponTag = new THREE.Mesh(
+    new THREE.BoxGeometry(0.52, 0.08, 0.08),
+    new THREE.MeshBasicMaterial({ color: 0x3ec1ff }),
+  )
+  weaponTag.position.set(0, 1.28, -0.28)
+
+  group.add(torso)
+  group.add(head)
+  group.add(weaponTag)
+  group.userData.id = id
+  group.traverse((obj) => {
+    if (obj.isMesh) {
+      obj.castShadow = true
+      obj.receiveShadow = true
+    }
+  })
+  scene.add(group)
+
+  return {
+    group,
+    weaponTag,
+    targetPos: new THREE.Vector3(0, 0, 0),
+    targetYaw: 0,
+  }
+}
+
+function setRemoteWeapon(remote, weapon) {
+  const colorByWeapon = {
+    pistol: 0x3ec1ff,
+    machineGun: 0xffc93e,
+    rifle: 0x8eff6b,
+    shotgun: 0xff7a7a,
+  }
+  remote.weaponTag.material.color.setHex(colorByWeapon[weapon] ?? 0x3ec1ff)
+}
+
+function applyRemotePlayerState(player) {
+  if (player.id === localPlayerId) return
+
+  let remote = otherPlayers.get(player.id)
+  if (!remote) {
+    remote = createRemotePlayer(player.id)
+    otherPlayers.set(player.id, remote)
+  }
+
+  remote.targetPos.set(player.x, player.y - playerHeight, player.z)
+  remote.targetYaw = player.yaw
+  setRemoteWeapon(remote, player.weapon)
+}
+
+function removeRemotePlayer(id) {
+  const remote = otherPlayers.get(id)
+  if (!remote) return
+  scene.remove(remote.group)
+  otherPlayers.delete(id)
+}
+
+function connectMultiplayer() {
+  const params = new URLSearchParams(window.location.search)
+  const customWs = params.get('ws')
+  const envWs = import.meta.env.VITE_MULTIPLAYER_WS_URL
+
+  let wsUrl = customWs || envWs
+  if (!wsUrl) {
+    const isLocal = ['localhost', '127.0.0.1'].includes(window.location.hostname)
+    if (!isLocal) {
+      setMultiplayerStatus('set VITE_MULTIPLAYER_WS_URL')
+      return
+    }
+    wsUrl = `ws://${window.location.hostname}:2567`
+  }
+
+  try {
+    multiplayerSocket = new WebSocket(wsUrl)
+  } catch {
+    setMultiplayerStatus('offline')
+    return
+  }
+
+  setMultiplayerStatus('connecting')
+
+  multiplayerSocket.addEventListener('open', () => {
+    multiplayerConnected = true
+    setMultiplayerStatus('online')
+  })
+
+  multiplayerSocket.addEventListener('message', (event) => {
+    let message
+    try {
+      message = JSON.parse(event.data)
+    } catch {
+      return
+    }
+
+    if (message.type === 'welcome') {
+      localPlayerId = message.id
+      for (const player of message.players) applyRemotePlayerState(player)
+      return
+    }
+
+    if (message.type === 'player_joined') {
+      applyRemotePlayerState(message.player)
+      return
+    }
+
+    if (message.type === 'player_left') {
+      removeRemotePlayer(message.id)
+      return
+    }
+
+    if (message.type === 'state') {
+      for (const player of message.players) applyRemotePlayerState(player)
+    }
+  })
+
+  multiplayerSocket.addEventListener('close', () => {
+    multiplayerConnected = false
+    localPlayerId = null
+    setMultiplayerStatus('offline')
+    for (const [id] of otherPlayers) removeRemotePlayer(id)
+
+    if (reconnectTimeout) clearTimeout(reconnectTimeout)
+    reconnectTimeout = setTimeout(() => {
+      connectMultiplayer()
+    }, 2000)
+  })
 }
 
 function updatePointsUI() {
@@ -434,6 +596,7 @@ const bulletMaterial = new THREE.MeshStandardMaterial({
 const bullets = []
 
 const forwardDir = new THREE.Vector3()
+const networkLookDir = new THREE.Vector3()
 const bulletVelocity = new THREE.Vector3()
 const bulletStart = new THREE.Vector3()
 const targetHitCenter = new THREE.Vector3()
@@ -779,6 +942,29 @@ function animate() {
     target.healthBar.lookAt(camera.position)
   }
 
+  for (const remote of otherPlayers.values()) {
+    remote.group.position.lerp(remote.targetPos, remoteLerp)
+    remote.group.rotation.y = lerpAngle(remote.group.rotation.y, remote.targetYaw, remoteLerp)
+  }
+
+  if (multiplayerConnected && localPlayerId && multiplayerSocket?.readyState === WebSocket.OPEN) {
+    lastStateSend += dt
+    if (lastStateSend >= stateSendRate) {
+      lastStateSend = 0
+      camera.getWorldDirection(networkLookDir)
+      multiplayerSocket.send(
+        JSON.stringify({
+          type: 'state',
+          x: controls.object.position.x,
+          y: controls.object.position.y,
+          z: controls.object.position.z,
+          yaw: Math.atan2(networkLookDir.x, networkLookDir.z),
+          weapon: currentWeapon,
+        }),
+      )
+    }
+  }
+
   if (!controls.isLocked) {
     updateBullets(dt)
     stationHintEl.style.display = 'none'
@@ -787,6 +973,7 @@ function animate() {
   renderer.render(scene, camera)
 }
 
+connectMultiplayer()
 animate()
 
 window.addEventListener('resize', () => {

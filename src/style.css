@@ -63,6 +63,15 @@ canvas {
   text-shadow: 0 0 6px #000;
 }
 
+#multiplayerStatus {
+  position: absolute;
+  right: 16px;
+  top: 36px;
+  color: #cbefff;
+  font-size: 14px;
+  text-shadow: 0 0 6px #000;
+}
+
 #pickupText {
   position: absolute;
   left: 50%;
@@ -153,6 +162,10 @@ canvas {
 
 .upgradeCard.locked {
   opacity: 0.7;
+}
+
+.upgradeCard.locked:hover {
+  transform: none;
 }
 
 .upgradeCard.locked .cost {
